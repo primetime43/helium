@@ -1,0 +1,126 @@
+--- a/chrome/app/generated_resources.grd
++++ b/chrome/app/generated_resources.grd
+@@ -12024,6 +12024,12 @@
+         <message name="IDS_TAB_CXMENU_SOUND_UNMUTE_SITE" desc="The label of the tab context menu item for unmuting one or more sites. NOTE: If having no explicit # makes the phrasing awkward, feel free to add a # as necessary. [ICU Syntax]">
+           {NUM_TABS, plural, =1 {Unmute site} other {Unmute sites}}
+         </message>
++        <message name="IDS_TAB_CXMENU_SOUND_MUTE_TAB" desc="The label of the tab context menu item for muting audio on one or more tabs. [ICU Syntax]">
++          {NUM_TABS, plural, =1 {Mute tab} other {Mute tabs}}
++        </message>
++        <message name="IDS_TAB_CXMENU_SOUND_UNMUTE_TAB" desc="The label of the tab context menu item for unmuting audio on one or more tabs. [ICU Syntax]">
++          {NUM_TABS, plural, =1 {Unmute tab} other {Unmute tabs}}
++        </message>
+         <message name="IDS_TAB_CXMENU_READ_LATER" desc="The label of the tab context menu item for adding one or more tabs to Read later.">
+           {NUM_TABS, plural,
+           =1 {Add tab to reading list}
+@@ -12146,6 +12152,12 @@
+         <message name="IDS_TAB_CXMENU_SOUND_UNMUTE_SITE" desc="In Title Case: The label of the tab context menu item for unmuting one or more sites. NOTE: If having no explicit # makes the phrasing awkward, feel free to add a # as necessary. [ICU Syntax]">
+           {NUM_TABS, plural, =1 {Unmute Site} other {Unmute Sites}}
+         </message>
++        <message name="IDS_TAB_CXMENU_SOUND_MUTE_TAB" desc="In Title Case: The label of the tab context menu item for muting audio on one or more tabs. [ICU Syntax]">
++          {NUM_TABS, plural, =1 {Mute Tab} other {Mute Tabs}}
++        </message>
++        <message name="IDS_TAB_CXMENU_SOUND_UNMUTE_TAB" desc="In Title Case: The label of the tab context menu item for unmuting audio on one or more tabs. [ICU Syntax]">
++          {NUM_TABS, plural, =1 {Unmute Tab} other {Unmute Tabs}}
++        </message>
+         <message name="IDS_TAB_CXMENU_READ_LATER" desc="In Title Case: The label of the tab context menu item for adding one or more tabs to Read later.">
+           {NUM_TABS, plural,
+           =1 {Add Tab to Reading List}
+--- a/chrome/browser/ui/tabs/tab_strip_model.h
++++ b/chrome/browser/ui/tabs/tab_strip_model.h
+@@ -758,6 +758,7 @@ class TabStripModel {
+     CommandToggleSiteMuted,
++    CommandToggleTabAudioMuted,
+     CommandSendTabToSelf,
+     CommandAddNote,
+--- a/chrome/browser/ui/tabs/tab_strip_model.cc
++++ b/chrome/browser/ui/tabs/tab_strip_model.cc
+@@ -2497,6 +2497,16 @@ bool TabStripModel::IsContextMenuCommand
+       return false;
+     }
+
++    case CommandToggleTabAudioMuted: {
++      std::vector<int> indices = GetIndicesForCommand(context_index);
++      for (int index : indices) {
++        if (!GetWebContentsAt(index)->GetLastCommittedURL().is_empty()) {
++          return true;
++        }
++      }
++      return false;
++    }
++
+     case CommandTogglePinned:
+       return true;
+
+@@ -2770,6 +2780,18 @@ void TabStripModel::ExecuteContextMenuCo
+       break;
+     }
+
++    case CommandToggleTabAudioMuted: {
++      const std::vector<int> indices = GetIndicesForCommand(context_index);
++      const bool will_mute = !AreAllTabsMuted(*this, indices);
++      for (int index : indices) {
++        content::WebContents* contents = GetWebContentsAt(index);
++        if (contents && !contents->GetLastCommittedURL().is_empty()) {
++          SetTabAudioMuted(contents, will_mute,
++                           TabMutedReason::kAudioIndicator, std::string());
++        }
++      }
++      break;
++    }
++
+     case CommandAddToReadLater: {
+       base::UmaHistogramCounts1000(
+--- a/chrome/browser/ui/tabs/tab_menu_model.cc
++++ b/chrome/browser/ui/tabs/tab_menu_model.cc
+@@ -250,6 +250,13 @@ void TabMenuModel::Build(TabStripModel*
+                     : l10n_util::GetPluralStringFUTF16(
+                           IDS_TAB_CXMENU_SOUND_UNMUTE_SITE, num_tabs));
+
++  const bool will_mute_tab = !AreAllTabsMuted(*tab_strip, indices);
++  AddItem(TabStripModel::CommandToggleTabAudioMuted,
++          will_mute_tab ? l10n_util::GetPluralStringFUTF16(
++                              IDS_TAB_CXMENU_SOUND_MUTE_TAB, num_tabs)
++                        : l10n_util::GetPluralStringFUTF16(
++                              IDS_TAB_CXMENU_SOUND_UNMUTE_TAB, num_tabs));
++
+   const bool display_read_later = tab_strip->delegate()->SupportsReadLater();
+   const bool display_send_to_self = send_tab_to_self::ShouldDisplayEntryPoint(
+--- a/chrome/browser/ui/tabs/tab_utils.h
++++ b/chrome/browser/ui/tabs/tab_utils.h
+@@ -16,4 +16,10 @@ bool AreAllSitesMuted(const TabStripMode
+ bool AreAllSitesMuted(const TabStripModel& tab_strip,
+                       const std::vector<int>& indices);
+
++// Returns true if the tab at |index| is audio-muted at the tab level.
++bool IsTabMuted(const TabStripModel& tab_strip, const int index);
++
++// Returns true if all tabs at |indices| are audio-muted at the tab level.
++bool AreAllTabsMuted(const TabStripModel& tab_strip,
++                     const std::vector<int>& indices);
++
+ #endif  // CHROME_BROWSER_UI_TABS_TAB_UTILS_H_
+--- a/chrome/browser/ui/tabs/tab_utils.cc
++++ b/chrome/browser/ui/tabs/tab_utils.cc
+@@ -45,3 +45,22 @@ bool AreAllSitesMuted(const TabStripMode
+   }
+   return true;
+ }
++
++bool IsTabMuted(const TabStripModel& tab_strip, const int index) {
++  content::WebContents* web_contents = tab_strip.GetWebContentsAt(index);
++  if (!web_contents) {
++    return false;
++  }
++  return web_contents->IsAudioMuted();
++}
++
++bool AreAllTabsMuted(const TabStripModel& tab_strip,
++                     const std::vector<int>& indices) {
++  for (int tab_index : indices) {
++    if (!IsTabMuted(tab_strip, tab_index)) {
++      return false;
++    }
++  }
++  return true;
++}
